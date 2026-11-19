@@ -1,0 +1,15 @@
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+python-multipart==0.0.20
+sqlalchemy==2.0.36
+pydantic==2.10.4
+pydantic-settings==2.7.0
+python-dotenv==1.0.1
+numpy==2.2.0
+opencv-python-headless==4.10.0.84
+ultralytics==8.3.55
+mediapipe==0.10.20
+anthropic==0.42.0
+httpx==0.28.1
+requests==2.32.3
+pytest==8.3.4
