@@ -171,13 +171,14 @@ export class RuleEngine {
         s.headTurnEmitted = false;
       }
 
-      // 2. Repeated unusual downward pitch. Debounce with a short episode gap.
-      if (student.headPitch > this.settings.lookingDownPitchThreshold) {
+      // 2. Repeated unusual downward pitch off-desk (lap/floor glance, not normal desk writing).
+      const offDeskPitchThreshold = Math.max(this.settings.lookingDownPitchThreshold, 48);
+      if (student.headPitch > offDeskPitchThreshold) {
         if (!s.downEpisodeOpen) {
           s.downEvents.push(frame.t);
           s.downEpisodeOpen = true;
         }
-      } else if (student.headPitch < this.settings.lookingDownPitchThreshold - 8) {
+      } else if (student.headPitch < offDeskPitchThreshold - 8) {
         s.downEpisodeOpen = false;
       }
       s.downEvents = s.downEvents.filter(
@@ -190,7 +191,7 @@ export class RuleEngine {
             "repeated_looking_down",
             frame.t,
             s.downEvents[0],
-            `${s.downEvents.length} downward-pitch episodes in ${this.settings.lookingDownWindowSec}s (pitch threshold ${this.settings.lookingDownPitchThreshold}°)`,
+            `${s.downEvents.length} off-desk downward episodes in ${this.settings.lookingDownWindowSec}s (pitch threshold ${offDeskPitchThreshold}°)`,
           ),
         );
         s.downEmitted = true;

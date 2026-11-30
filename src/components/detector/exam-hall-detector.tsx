@@ -42,6 +42,7 @@ export interface TrackedCandidate {
   confidence: number;
   violationFrames: number;   // consecutive frames in non-normal state
   neutralFrames: number;     // consecutive frames in normal state
+  recentPhoneFrames?: number;// hold phone detection memory across async inference frames
   confirmedStatus: "normal" | "warning" | "flagged"; // hysteresis-confirmed status
   history: {
     time: number;
@@ -56,7 +57,7 @@ export interface IncidentEvent {
   candidateLabel: string;
   timeSec: number;
   formattedTime: string;
-  type: "head_turn" | "looking_down" | "restless" | "out_of_seat" | "phone";
+  type: "head_turn" | "looking_down" | "restless" | "out_of_seat" | "phone" | "neighbor_gaze";
   severity: "warning" | "flagged";
   description: string;
 }
@@ -140,6 +141,8 @@ export function ExamHallDetector() {
 
   // Performance & CV internal refs
   const prevFrameDataRef = useRef<Uint8ClampedArray | null>(null);
+  const analysisCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const analysisPrevFrameRef = useRef<Uint8ClampedArray | null>(null);
   const fpsCountRef = useRef<{ frames: number; lastTime: number }>({ frames: 0, lastTime: performance.now() });
   const isInferringRef = useRef<boolean>(false);
   const lastInferenceTimeRef = useRef<number>(0);
@@ -505,6 +508,7 @@ export function ExamHallDetector() {
     nextCandidateIdRef.current = 1;
     latestAiDetectionsRef.current = [];
     prevFrameDataRef.current = null;
+    analysisPrevFrameRef.current = null;
     setCandidates([]);
     setIncidents([]);
     lastIncidentTimeRef.current.clear();
@@ -916,38 +920,56 @@ export function ExamHallDetector() {
 
     ctx.clearRect(0, 0, vWidth, vHeight);
 
-    // --- STEP 1: ASYNC AI NEURAL INFERENCE (UP TO 60 CANDIDATES FOR 20+ STUDENTS) ---
-    // Pass maxNumBoxes = 60 and minScore down to 0.10 so COCO-SSD returns all seated candidates in all rows
+    // Prepare analysis canvas (320x180) to extract pixel gradients and body motion
+    if (!analysisCanvasRef.current) {
+      analysisCanvasRef.current = document.createElement("canvas");
+    }
+    const aCanvas = analysisCanvasRef.current;
+    if (aCanvas.width !== 320 || aCanvas.height !== 180) {
+      aCanvas.width = 320;
+      aCanvas.height = 180;
+    }
+    const aCtx = aCanvas.getContext("2d", { willReadFrequently: true });
+    let framePixelData: Uint8ClampedArray | null = null;
+    if (aCtx) {
+      try {
+        aCtx.drawImage(video, 0, 0, 320, 180);
+        framePixelData = aCtx.getImageData(0, 0, 320, 180).data;
+      } catch {
+        framePixelData = null;
+      }
+    }
+
+    // --- STEP 1: ASYNC AI NEURAL INFERENCE (ACCURATE MULTI-STUDENT & PHONE DETECTION) ---
     if (modelRef.current && !isInferringRef.current && now - lastInferenceTimeRef.current > 120) {
       isInferringRef.current = true;
       lastInferenceTimeRef.current = now;
 
-      const aiMinScore = Math.max(0.08, Math.min(0.18, confidenceThreshold * 0.55));
-
+      // Sensitive detection floor (0.05) so small mobile phones and distant candidates are not missed
       modelRef.current
-        .detect(video, 90, aiMinScore)
+        .detect(video, 80, 0.05)
         .then((predictions: any[]) => {
           const freshDetections: RawDetection[] = [];
           for (const pred of predictions) {
             const isPerson = pred.class === "person";
-            const minScore = isPerson ? aiMinScore : confidenceThreshold;
+            const isPhone = pred.class === "cell phone" || pred.class === "remote";
+            const minScore = isPhone ? 0.05 : isPerson ? 0.10 : confidenceThreshold;
             if (pred.score < minScore) continue;
 
             const [px, py, pw, ph] = pred.bbox;
             const normBox: [number, number, number, number] = [
               Math.max(0, Math.min(1, px / vWidth)),
               Math.max(0, Math.min(1, py / vHeight)),
-              Math.max(0.04, Math.min(1, pw / vWidth)),
-              Math.max(0.05, Math.min(1, ph / vHeight)),
+              Math.max(isPhone ? 0.015 : 0.04, Math.min(1, pw / vWidth)),
+              Math.max(isPhone ? 0.015 : 0.05, Math.min(1, ph / vHeight)),
             ];
 
-            // Drop COCO-SSD boxes that span more than 55% width or 88% height —
-            // these are whole-scene bounding detections, not individual students
-            if (normBox[2] > 0.55 || normBox[3] > 0.88) continue;
+            // Only drop true full-frame background wrapper detections
+            if (isPerson && normBox[2] > 0.94 && normBox[3] > 0.94) continue;
 
             freshDetections.push({
               box: normBox,
-              class: pred.class,
+              class: isPhone ? "cell phone" : pred.class,
               score: pred.score,
             });
           }
@@ -963,23 +985,19 @@ export function ExamHallDetector() {
     let detectedPersons: RawDetection[] = latestAiDetectionsRef.current.filter((d) => d.class === "person");
     let detectedPhones: RawDetection[] = latestAiDetectionsRef.current.filter((d) => d.class === "cell phone");
 
-    // ── STEP A: SIZE CAP FILTER ──────────────────────────────────────────────
-    // Drop any box that is wider than 55% OR taller than 88% of the frame —
-    // these are whole-body / whole-scene wrapping detections, not individuals.
-    const sizeCapped = detectedPersons.filter(
-      (d) => d.box[2] <= 0.55 && d.box[3] <= 0.88
+    // ── STEP A: FILTER FULL-BACKGROUND BOXES ─────────────────────────────────
+    detectedPersons = detectedPersons.filter(
+      (d) => !(d.box[2] > 0.94 && d.box[3] > 0.94)
     );
-    // Only apply the cap if it doesn't wipe everything out
-    if (sizeCapped.length > 0) detectedPersons = sizeCapped;
 
-    // ── STEP B: STANDARD NMS (IoU > 0.40) ───────────────────────────────────
-    // Removes duplicate boxes on the SAME person (similar-sized, high overlap).
+    // ── STEP B: STANDARD NMS (IoU > 0.50) ───────────────────────────────────
+    // Preserve adjacent students seated closely side-by-side without merging desks
     const nmsPersons: RawDetection[] = [];
     const sortedPersons = [...detectedPersons].sort((a, b) => b.score - a.score);
     for (const cand of sortedPersons) {
       let isDuplicate = false;
       for (const accepted of nmsPersons) {
-        if (computeIoU(cand.box, accepted.box) > 0.40) {
+        if (computeIoU(cand.box, accepted.box) > 0.50) {
           isDuplicate = true;
           break;
         }
@@ -990,9 +1008,7 @@ export function ExamHallDetector() {
     }
 
     // ── STEP C: CONTAINMENT SUPPRESSION ─────────────────────────────────────
-    // A large "wrapper" box that CONTAINS individual student boxes has LOW IoU
-    // with each small box, so standard NMS misses it.  Here we suppress any box
-    // that fully or mostly contains 2+ smaller boxes — it is a spurious envelope.
+    // Suppress wrapper boxes that falsely engulf multiple individual students
     const afterContainment: RawDetection[] = [];
     for (let i = 0; i < nmsPersons.length; i++) {
       const candidate = nmsPersons[i];
@@ -1000,25 +1016,23 @@ export function ExamHallDetector() {
       for (let j = 0; j < nmsPersons.length; j++) {
         if (i === j) continue;
         const other = nmsPersons[j];
-        // candidate is "large" relative to other; check how much of other it covers
-        if (computeContainment(candidate.box, other.box) > 0.65) {
+        if (computeContainment(candidate.box, other.box) > 0.70) {
           containsCount++;
         }
       }
-      // If this box engulfs 2 or more other individual boxes, suppress it
       if (containsCount >= 2) continue;
       afterContainment.push(candidate);
     }
     detectedPersons = afterContainment.length > 0 ? afterContainment : nmsPersons;
 
-    // --- STEP 2: MULTI-STUDENT EXAM HALL MATRIX (20+ INDIVIDUAL STUDENTS) ---
+    // --- STEP 2: MULTI-STUDENT EXAM COVERAGE ---
     if (mode === "sample") {
-      // Load full 20-candidate examination hall grid
-      const grid30 = generateExamHall30Grid(videoTime);
-      detectedPersons = grid30;
-
-      // Simulate unauthorized cell phone on Candidate #11 desk
-      if (detectPhones) {
+      // If AI detects real students in the sample video, use real detections!
+      // Only fallback to synthetic grid if model hasn't finished loading yet
+      if (detectedPersons.length === 0 && hallCapacityMode === "hall_20") {
+        detectedPersons = generateExamHall30Grid(videoTime);
+      }
+      if (detectPhones && detectedPersons.length >= 10 && detectedPhones.length === 0) {
         detectedPhones.push({
           box: [0.065, 0.36, 0.035, 0.045],
           class: "cell phone",
@@ -1026,9 +1040,7 @@ export function ExamHallDetector() {
         });
       }
     } else {
-      // In live camera or uploaded video:
-      // If AI detects fewer candidates than hall capacity, optical desk sectors supplement occluded desks
-      // Only fall back to optical when AI found nobody at all
+      // In live camera or uploaded video fallback if 0 detected
       if (detectedPersons.length === 0) {
         const opticalCandidates = extractOpticalCandidateBoxes(video, vWidth, vHeight);
         for (const oc of opticalCandidates) {
@@ -1037,12 +1049,11 @@ export function ExamHallDetector() {
       }
     }
 
-    // --- STEP 3: CANDIDATE TRACKING & IDENTITY ASSOCIATION (SORT / BYTETRACK PIPELINE) ---
+    // --- STEP 3: CANDIDATE TRACKING & IDENTITY ASSOCIATION ---
     const currentTracks = candidatesRef.current;
     const updatedTracks = new Map<number, TrackedCandidate>();
     const matchedTrackIds = new Set<number>();
 
-    // Sort detections by score descending
     const sortedDetections = [...detectedPersons].sort((a, b) => b.score - a.score);
 
     for (const det of sortedDetections) {
@@ -1054,9 +1065,7 @@ export function ExamHallDetector() {
         const iou = computeIoU(det.box, track.box);
         const centerDist = computeCenterDist(det.box, track.box);
 
-        // Strict distance threshold proportional to candidate box size
-        // Clamped to at most 0.10 to prevent stealing adjacent student's ID
-        const maxAllowedDist = Math.min(0.10, Math.max(track.box[2], track.box[3]) * 0.7);
+        const maxAllowedDist = Math.max(0.14, Math.max(track.box[2], track.box[3]) * 0.85);
 
         let matchScore = 0;
         if (iou > 0.12) {
@@ -1082,9 +1091,8 @@ export function ExamHallDetector() {
         candidateId = nextCandidateIdRef.current++;
       }
 
-      // Smooth box transition — higher inertia = fluid glide, no jitter
-      // 0.20 means only 20% of new position is applied each frame → very smooth
-      const smoothFactor = existingTrack ? 0.20 : 1.0;
+      // Smooth box transition for stable tracking
+      const smoothFactor = existingTrack ? 0.30 : 1.0;
       const smoothBox: [number, number, number, number] = existingTrack
         ? [
             existingTrack.box[0] * (1 - smoothFactor) + det.box[0] * smoothFactor,
@@ -1100,32 +1108,70 @@ export function ExamHallDetector() {
       const personPixelW = bw * vWidth;
       const personPixelH = bh * vHeight;
 
-      // Phone proximity check
+      // Phone proximity check:
+      // Generously covers phone in hand, on desk in front, or held near body
       let phoneDetected = false;
       if (detectPhones) {
         for (const phone of detectedPhones) {
           const [phX, phY, phW, phH] = phone.box;
-          if (
-            phX < bx + bw + 0.02 &&
-            phX + phW > bx - 0.02 &&
-            phY < by + bh + 0.02 &&
-            phY + phH > by
-          ) {
+          const phoneCX = phX + phW / 2;
+          const phoneCY = phY + phH / 2;
+
+          // If there is only 1 candidate in the hall (or webcam mode), ANY detected phone belongs to them!
+          if (sortedDetections.length === 1 || mode === "camera") {
+            phoneDetected = true;
+            break;
+          }
+
+          // Horizontally: within candidate box plus 20% margin on each side
+          // Vertically: from candidate head down to 35% below candidate box (lap/desk level)
+          const inHorizontal = phoneCX >= bx - 0.20 && phoneCX <= bx + bw + 0.20;
+          const inVertical = phoneCY >= by - 0.08 && phoneCY <= by + bh + 0.35;
+
+          if (inHorizontal && inVertical) {
+            phoneDetected = true;
+            break;
+          }
+
+          // Or if this candidate is the closest candidate to the phone within 0.40 distance
+          const myDist = Math.hypot(phoneCX - (bx + bw / 2), phoneCY - (by + bh / 2));
+          let isClosest = true;
+          for (const other of sortedDetections) {
+            if (other === det) continue;
+            const otherDist = Math.hypot(
+              phoneCX - (other.box[0] + other.box[2] / 2),
+              phoneCY - (other.box[1] + other.box[3] / 2)
+            );
+            if (otherDist < myDist) {
+              isClosest = false;
+              break;
+            }
+          }
+          if (isClosest && myDist < 0.40) {
             phoneDetected = true;
             break;
           }
         }
       }
 
-      // Neutral anchor box for calibrated neutral posture
+      // Temporal memory: hold phone state for 60 frames (~2.0s) to bridge async inference intervals
+      let recentPhoneFrames = existingTrack?.recentPhoneFrames ?? 0;
+      if (phoneDetected) {
+        recentPhoneFrames = 60;
+      } else if (recentPhoneFrames > 0) {
+        recentPhoneFrames--;
+        phoneDetected = true;
+      }
+
+      // Neutral seated desk anchor
       let anchorBox: [number, number, number, number];
       if (existingTrack?.anchorBox) {
         if (existingTrack.status === "normal") {
           anchorBox = [
-            existingTrack.anchorBox[0] * 0.96 + smoothBox[0] * 0.04,
-            existingTrack.anchorBox[1] * 0.96 + smoothBox[1] * 0.04,
-            existingTrack.anchorBox[2] * 0.96 + smoothBox[2] * 0.04,
-            existingTrack.anchorBox[3] * 0.96 + smoothBox[3] * 0.04,
+            existingTrack.anchorBox[0] * 0.97 + smoothBox[0] * 0.03,
+            existingTrack.anchorBox[1] * 0.97 + smoothBox[1] * 0.03,
+            existingTrack.anchorBox[2] * 0.97 + smoothBox[2] * 0.03,
+            existingTrack.anchorBox[3] * 0.97 + smoothBox[3] * 0.03,
           ];
         } else {
           anchorBox = existingTrack.anchorBox;
@@ -1134,108 +1180,248 @@ export function ExamHallDetector() {
         anchorBox = smoothBox;
       }
 
-      // --- STEP 4: BODY LANGUAGE & HEAD POSE ESTIMATION ---
+      // --- STEP 4: BODY MOVEMENT, NECK POSE & PAPER MONITORING ---
       let headYaw: "center" | "left" | "right" | "down" = "center";
       let motionLevel: "calm" | "moderate" | "high" = "calm";
-      let status: "normal" | "warning" | "flagged" = "normal";
-      let reason = "Normal posture (facing camera)";
+      let neckLateralOffset = 0; // Relative horizontal offset of head vs seated torso
 
-      if (existingTrack) {
-        const dx = Math.abs(smoothBox[0] - existingTrack.box[0]) * vWidth;
-        const dy = Math.abs(smoothBox[1] - existingTrack.box[1]) * vHeight;
-        const totalDelta = Math.sqrt(dx * dx + dy * dy);
+      if (framePixelData) {
+        const sx = Math.max(0, Math.min(315, Math.round(bx * 320)));
+        const sy = Math.max(0, Math.min(175, Math.round(by * 180)));
+        const sw = Math.max(8, Math.min(320 - sx, Math.round(bw * 320)));
+        const sh = Math.max(12, Math.min(180 - sy, Math.round(bh * 180)));
 
-        if (totalDelta > 40) {
-          motionLevel = "high";
-        } else if (totalDelta > 14) {
-          motionLevel = "moderate";
-        } else {
-          motionLevel = "calm";
+        // 1. Head & Neck Band (Upper 28% of person box)
+        const headH = Math.max(3, Math.round(sh * 0.28));
+        let headSumX = 0;
+        let headTotalWeight = 0;
+
+        for (let col = 1; col < sw - 1; col++) {
+          let colGrad = 0;
+          let colSkin = 0;
+          for (let row = 0; row < headH; row++) {
+            const idx = ((sy + row) * 320 + (sx + col)) * 4;
+            const leftIdx = idx - 4;
+            const rightIdx = idx + 4;
+            // Spatial gradient (edges of head, face profile, hair)
+            colGrad +=
+              Math.abs(framePixelData[rightIdx] - framePixelData[leftIdx]) +
+              Math.abs(framePixelData[rightIdx + 1] - framePixelData[leftIdx + 1]) +
+              Math.abs(framePixelData[rightIdx + 2] - framePixelData[leftIdx + 2]);
+
+            // Skin tone balance
+            const r = framePixelData[idx];
+            const g = framePixelData[idx + 1];
+            const b = framePixelData[idx + 2];
+            const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+            const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+            if (cr >= 130 && cr <= 178 && cb >= 78 && cb <= 132) {
+              colSkin += 50;
+            }
+          }
+          const w = colGrad + colSkin;
+          headSumX += col * w;
+          headTotalWeight += w;
         }
 
-        // Relative displacement against calibrated neutral center anchor
-        const curCenterX = smoothBox[0] + smoothBox[2] / 2;
-        const curCenterY = smoothBox[1] + smoothBox[3] / 2;
-        const ancCenterX = anchorBox[0] + anchorBox[2] / 2;
-        const ancCenterY = anchorBox[1] + anchorBox[3] / 2;
+        // 2. Torso & Shoulder Band (32% to 65% of person box)
+        const torsoYStart = Math.round(sh * 0.32);
+        const torsoYEnd = Math.round(sh * 0.65);
+        let torsoSumX = 0;
+        let torsoTotalGrad = 0;
 
-        const xOffset = curCenterX - ancCenterX;
-        const yOffset = curCenterY - ancCenterY;
+        for (let col = 1; col < sw - 1; col++) {
+          let colGrad = 0;
+          for (let row = torsoYStart; row < torsoYEnd; row++) {
+            const idx = ((sy + row) * 320 + (sx + col)) * 4;
+            const leftIdx = idx - 4;
+            const rightIdx = idx + 4;
+            colGrad +=
+              Math.abs(framePixelData[rightIdx] - framePixelData[leftIdx]) +
+              Math.abs(framePixelData[rightIdx + 1] - framePixelData[leftIdx + 1]) +
+              Math.abs(framePixelData[rightIdx + 2] - framePixelData[leftIdx + 2]);
+          }
+          torsoSumX += col * colGrad;
+          torsoTotalGrad += colGrad;
+        }
 
-        // Adaptive sensitivity
-        const yawThreshold = Math.max(0.015, (headTurnSensitivity / 100) * 0.07);
+        const headCenterX = headTotalWeight > 40 ? headSumX / headTotalWeight : sw / 2;
+        const torsoCenterX = torsoTotalGrad > 40 ? torsoSumX / torsoTotalGrad : sw / 2;
 
-        if (xOffset > yawThreshold) {
-          headYaw = "right";
-        } else if (xOffset < -yawThreshold) {
-          headYaw = "left";
-        } else if (yOffset > 0.035) {
-          headYaw = "down";
+        // Normalized neck lateral offset (-0.5 to +0.5 of person box width)
+        neckLateralOffset = (headCenterX - torsoCenterX) / sw;
+
+        // 3. Motion Energy within Person Box (Body restlessness vs writing calmly at desk)
+        if (analysisPrevFrameRef.current && analysisPrevFrameRef.current.length === 320 * 180 * 4) {
+          let diffSum = 0;
+          let sampleCount = 0;
+          const prev = analysisPrevFrameRef.current;
+          for (let y = sy; y < sy + sh; y += 2) {
+            for (let x = sx; x < sx + sw; x += 2) {
+              const idx = (y * 320 + x) * 4;
+              diffSum +=
+                Math.abs(framePixelData[idx] - prev[idx]) +
+                Math.abs(framePixelData[idx + 1] - prev[idx + 1]) +
+                Math.abs(framePixelData[idx + 2] - prev[idx + 2]);
+              sampleCount++;
+            }
+          }
+          const avgMotion = sampleCount > 0 ? diffSum / (sampleCount * 3) : 0;
+          motionLevel = avgMotion > 28 ? "high" : avgMotion > 11 ? "moderate" : "calm";
         }
       }
 
-      // ── HYSTERESIS CLASSIFICATION ─────────────────────────────────────────
-      // Raw single-frame signal (not committed yet)
+      // Threshold dynamically scaled by sensitivity slider (default 25)
+      // Normal exam writing posture has lateral offset between -0.05 and +0.05
+      const turnThreshold = Math.max(0.055, 0.085 - (headTurnSensitivity / 100) * 0.04);
+
+      if (neckLateralOffset > turnThreshold) {
+        headYaw = "right";
+      } else if (neckLateralOffset < -turnThreshold) {
+        headYaw = "left";
+      } else {
+        // Head is centered over body and desk — NORMAL
+        headYaw = "center";
+      }
+
+      // 4. Neighbor Paper Cheating Detection
+      // Check whether an adjacent candidate is seated in the direction of the neck turn
+      let lookingAtNeighborPaper = false;
+      let neighborDirection: "left" | "right" | null = null;
+
+      const myCenterX = smoothBox[0] + smoothBox[2] / 2;
+      const myCenterY = smoothBox[1] + smoothBox[3] / 2;
+
+      // Scan all other candidates from both active tracks and current detections
+      const candidatesToScan: Array<{ box: [number, number, number, number] }> = [];
+      for (const [id, track] of currentTracks.entries()) {
+        if (id !== candidateId) {
+          candidatesToScan.push({ box: track.box });
+        }
+      }
+      for (const detOther of sortedDetections) {
+        if (detOther !== det) {
+          candidatesToScan.push({ box: detOther.box });
+        }
+      }
+
+      if (headYaw === "right") {
+        for (const other of candidatesToScan) {
+          const oCX = other.box[0] + other.box[2] / 2;
+          const oCY = other.box[1] + other.box[3] / 2;
+          const dx = oCX - myCenterX;
+          const dy = Math.abs(oCY - myCenterY);
+
+          // Neighbor is seated to the right (dx > 0.03 and within classroom range dx < 0.60, dy < 0.35)
+          if (dx > 0.03 && dx < 0.60 && dy < 0.35) {
+            lookingAtNeighborPaper = true;
+            neighborDirection = "right";
+            break;
+          }
+        }
+      } else if (headYaw === "left") {
+        for (const other of candidatesToScan) {
+          const oCX = other.box[0] + other.box[2] / 2;
+          const oCY = other.box[1] + other.box[3] / 2;
+          const dx = myCenterX - oCX;
+          const dy = Math.abs(oCY - myCenterY);
+
+          // Neighbor is seated to the left (dx > 0.03 and within classroom range dx < 0.60, dy < 0.35)
+          if (dx > 0.03 && dx < 0.60 && dy < 0.35) {
+            lookingAtNeighborPaper = true;
+            neighborDirection = "left";
+            break;
+          }
+        }
+      }
+
+      // 5. Behavior Classification
+      // Looking down or facing desk is completely normal exam writing behavior!
+      // ALL violations start as WARNING first, then escalate to FLAGGED after sustained detection.
       let rawStatus: "normal" | "warning" | "flagged" = "normal";
-      let rawReason = "Normal posture (facing camera)";
+      let rawReason = "Normal posture (attentive at desk)";
 
       if (phoneDetected) {
-        rawStatus = "flagged";
-        rawReason = "Cell phone / unauthorized device detected";
-      } else if (smoothBox[1] < 0.03 && smoothBox[3] < 0.35) {
-        rawStatus = "flagged";
-        rawReason = "Out of seat / standing up";
-      } else if (headYaw === "left") {
         rawStatus = "warning";
-        rawReason = "Head turned left (looking sideways)";
-      } else if (headYaw === "right") {
+        rawReason = "⚠ Cell phone / unauthorized device detected";
+      } else if (smoothBox[1] < 0.04 && smoothBox[3] < 0.35) {
         rawStatus = "warning";
-        rawReason = "Head turned right (looking sideways)";
-      } else if (headYaw === "down") {
+        rawReason = "⚠ Out of seat / standing up";
+      } else if (lookingAtNeighborPaper) {
         rawStatus = "warning";
-        rawReason = "Looking down repeatedly off-desk";
+        rawReason = `⚠ Looking at neighbor's paper (${neighborDirection} desk)`;
+      } else if (headYaw === "left" || headYaw === "right") {
+        rawStatus = "warning";
+        rawReason = `Head turned sideways (${headYaw})`;
       } else if (motionLevel === "high") {
         rawStatus = "warning";
-        rawReason = "Excessive movement / restless";
+        rawReason = "Excessive body movement / restless";
+      } else {
+        rawStatus = "normal";
+        rawReason = "Normal posture (attentive at desk)";
       }
 
-      // Hysteresis counters: violations must persist 8 frames before confirming,
-      // and clear only after 12 consecutive clean frames — prevents false positives from jitter
-      const VIOLATION_CONFIRM_FRAMES = 8;
-      const CLEAR_FRAMES = 12;
+      // 6. Hysteresis State Machine — WARNING FIRST, THEN FLAG
+      //
+      // Phase 1 (Warning):   violation detected → yellow warning box immediately (after WARN_CONFIRM frames)
+      // Phase 2 (Escalation): violation persists → red flag ONLY after FLAG_ESCALATE frames (~2-3 seconds)
+      // Phase 3 (Clear):      violation stops  → requires CLEAR_FRAMES clean frames to go back to green
+      //
+      // This prevents instant red flags. Users see yellow first, then red only if the behavior continues.
+      
+      // Frames needed to confirm initial warning (yellow box appears)
+      const WARN_CONFIRM_FRAMES = phoneDetected ? 3 : lookingAtNeighborPaper ? 6 : 10;
+      // Frames needed to ESCALATE from warning to flagged (red box appears)
+      // ~2.5 seconds at 30fps for phone, ~3.5s for neighbor gaze, ~4s for other warnings
+      const FLAG_ESCALATE_FRAMES = phoneDetected ? 75 : lookingAtNeighborPaper ? 105 : 120;
+      // Frames needed to clear back to normal
+      const CLEAR_FRAMES = 15;
 
       let violationFrames = existingTrack?.violationFrames ?? 0;
       let neutralFrames   = existingTrack?.neutralFrames   ?? 0;
       let confirmedStatus = existingTrack?.confirmedStatus ?? "normal";
+      let status: "normal" | "warning" | "flagged" = "normal";
+      let reason = "Normal posture (attentive at desk)";
 
       if (rawStatus !== "normal") {
         violationFrames++;
         neutralFrames = 0;
-        if (violationFrames >= VIOLATION_CONFIRM_FRAMES) {
-          confirmedStatus = rawStatus;
-          status  = rawStatus;
-          reason  = rawReason;
+
+        if (violationFrames >= FLAG_ESCALATE_FRAMES) {
+          // Sustained violation → escalate to RED FLAG
+          confirmedStatus = "flagged";
+          status = "flagged";
+          reason = rawReason.replace("⚠ ", "🚨 CONFIRMED: ");
+        } else if (violationFrames >= WARN_CONFIRM_FRAMES) {
+          // Enough frames to show WARNING (yellow) but not yet flagged
+          confirmedStatus = "warning";
+          status = "warning";
+          reason = rawReason;
         } else {
-          // Not yet confirmed — keep prior confirmed state
+          // Still accumulating frames — keep prior confirmed state
           status = confirmedStatus;
-          reason = confirmedStatus !== "normal" ? rawReason : "Normal posture (facing camera)";
+          reason = confirmedStatus !== "normal" ? (existingTrack?.reason ?? rawReason) : "Normal posture (attentive at desk)";
         }
       } else {
         neutralFrames++;
-        violationFrames = 0;
+        // Gradual decay so single-frame pixel noise doesn't wipe out legitimate violations
+        violationFrames = Math.max(0, violationFrames - 2);
         if (neutralFrames >= CLEAR_FRAMES) {
           confirmedStatus = "normal";
+          violationFrames = 0;
         }
         status = confirmedStatus;
         reason = confirmedStatus !== "normal"
-          ? (existingTrack?.reason ?? "Normal posture (facing camera)")
-          : "Normal posture (facing camera)";
+          ? (existingTrack?.reason ?? "Normal posture (attentive at desk)")
+          : "Normal posture (attentive at desk)";
       }
 
-      // Incident record trigger — only fires when status actually confirms
+      // Incident record trigger — fires when status escalates to warning or flagged
       const incidentKey = `${candidateId}-${status}-${reason}`;
       const lastIncidentTime = lastIncidentTimeRef.current.get(incidentKey) || -999;
-      if (status !== "normal" && violationFrames === VIOLATION_CONFIRM_FRAMES && videoTime - lastIncidentTime > 5.0) {
+      const isEscalationPoint = (status === "warning" && violationFrames === WARN_CONFIRM_FRAMES) ||
+                                (status === "flagged" && violationFrames === FLAG_ESCALATE_FRAMES);
+      if (status !== "normal" && isEscalationPoint && videoTime - lastIncidentTime > 5.0) {
         lastIncidentTimeRef.current.set(incidentKey, videoTime);
         const newIncident: IncidentEvent = {
           id: `inc-${Date.now()}-${candidateId}`,
@@ -1245,10 +1431,10 @@ export function ExamHallDetector() {
           formattedTime: formatTime(videoTime),
           type: phoneDetected
             ? "phone"
+            : lookingAtNeighborPaper
+            ? "neighbor_gaze"
             : status === "flagged"
             ? "out_of_seat"
-            : headYaw === "down"
-            ? "looking_down"
             : "head_turn",
           severity: status,
           description: reason,
@@ -1256,7 +1442,7 @@ export function ExamHallDetector() {
         setIncidents((prev) => [newIncident, ...prev].slice(0, 50));
       }
 
-      const flagsCount = (existingTrack?.flagsCount || 0) + (violationFrames === VIOLATION_CONFIRM_FRAMES ? 1 : 0);
+      const flagsCount = (existingTrack?.flagsCount || 0) + (isEscalationPoint ? 1 : 0);
 
       const updatedCandidate: TrackedCandidate = {
         id: candidateId,
@@ -1273,6 +1459,7 @@ export function ExamHallDetector() {
         confidence: det.score,
         violationFrames,
         neutralFrames,
+        recentPhoneFrames,
         confirmedStatus,
         history: existingTrack
           ? [...existingTrack.history.slice(-8), { time: videoTime, status, reason }]
@@ -1297,10 +1484,10 @@ export function ExamHallDetector() {
     }
 
     // --- STEP 5: TRACK RETENTION BUFFER (PREVENTS DROPOUT & KEEPS 20+ STUDENTS STABLE) ---
-    // Retain unmatched existing tracks for up to 60 frames (~2.5s) to tolerate transient occlusions
+    // Retain unmatched existing tracks for up to 30 frames (~1.2s) to tolerate transient occlusions
     for (const [id, track] of currentTracks.entries()) {
       if (!matchedTrackIds.has(id)) {
-        if ((track.lostFrames || 0) < 18) {
+        if ((track.lostFrames || 0) < 30) {
           const retainedCandidate: TrackedCandidate = {
             ...track,
             lostFrames: (track.lostFrames || 0) + 1,
@@ -1308,6 +1495,7 @@ export function ExamHallDetector() {
             status: track.confirmedStatus ?? track.status,
             violationFrames: 0,
             neutralFrames: 0,
+            recentPhoneFrames: track.recentPhoneFrames ? Math.max(0, track.recentPhoneFrames - 1) : 0,
           };
           updatedTracks.set(id, retainedCandidate);
 
@@ -1326,7 +1514,44 @@ export function ExamHallDetector() {
       }
     }
 
+    // --- STEP 6: VISUAL PHONE BOUNDING BOXES & BADGES ---
+    if (detectPhones && detectedPhones.length > 0) {
+      for (const phone of detectedPhones) {
+        const [phX, phY, phW, phH] = phone.box;
+        const px = phX * vWidth;
+        const py = phY * vHeight;
+        const pw = phW * vWidth;
+        const ph = phH * vHeight;
+
+        ctx.save();
+        ctx.strokeStyle = "rgba(239, 68, 68, 0.95)";
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([5, 3]);
+        ctx.strokeRect(px, py, pw, ph);
+
+        // Glowing badge above phone
+        ctx.setLineDash([]);
+        ctx.fillStyle = "rgba(220, 38, 38, 0.95)";
+        const label = `📱 PHONE ${(phone.score * 100).toFixed(0)}%`;
+        ctx.font = "bold 11px system-ui, sans-serif";
+        const textW = ctx.measureText(label).width;
+        ctx.fillRect(px, Math.max(0, py - 20), textW + 12, 18);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(label, px + 6, Math.max(13, py - 6));
+        ctx.restore();
+      }
+    }
+
     candidatesRef.current = updatedTracks;
+
+    // Save frame data for next-frame motion energy calculation
+    if (framePixelData) {
+      if (!analysisPrevFrameRef.current || analysisPrevFrameRef.current.length !== framePixelData.length) {
+        analysisPrevFrameRef.current = new Uint8ClampedArray(framePixelData);
+      } else {
+        analysisPrevFrameRef.current.set(framePixelData);
+      }
+    }
 
     // Composite recording canvas update for local video clip export
     if (isRecordingClipRef.current && recordingCanvasRef.current) {

@@ -147,7 +147,8 @@ class ExamAnalyzer:
             tracker="bytetrack.yaml",
             verbose=False,
             classes=TRACKED_CLASSES,
-            conf=0.3,
+            conf=0.25,
+            iou=0.35,
         )
         detections: list[Detection] = []
         phones: list[tuple[float, float, float, float]] = []
@@ -216,6 +217,25 @@ class ExamAnalyzer:
                     best = (distance, other.student_id)
             if best:
                 obs.nearest_distance, obs.nearest_student_id = best
+            # Determine if head yaw is directed toward the nearest neighbor.
+            # If so, mark a special field so the rule engine can escalate to red.
+            if best and obs.nearest_distance is not None:
+                nearest_other = next((o for o in observations if o.student_id == best[1]), None)
+                if nearest_other:
+                    n_cx = nearest_other.bbox["x"] + nearest_other.bbox["w"] / 2
+                    neighbor_on_right = n_cx > cx
+                    # yaw > 0 → face turned right; yaw < 0 → face turned left
+                    gaze_toward_neighbor = (
+                        neighbor_on_right and obs.head_yaw > 15
+                    ) or (
+                        not neighbor_on_right and obs.head_yaw < -15
+                    )
+                    # Store on observation so the rule engine can read it
+                    obs.gazing_at_neighbor = gaze_toward_neighbor and obs.nearest_distance < 0.35
+                else:
+                    obs.gazing_at_neighbor = False
+            else:
+                obs.gazing_at_neighbor = False
         del duration
         return observations
 

@@ -37,6 +37,7 @@ class Observation:
     phone_visible: bool = False
     nearest_student_id: str | None = None
     nearest_distance: float | None = None
+    gazing_at_neighbor: bool = False
 
 
 @dataclass
@@ -105,8 +106,14 @@ class RuleEngine:
             if abs(obs.head_yaw) > cfg.head_yaw_threshold:
                 if state.head_turn_since is None:
                     state.head_turn_since = t
+                # Escalate immediately to major if gazing directly at a neighbor's paper
+                if obs.gazing_at_neighbor:
+                    # Use a shorter duration threshold for confirmed neighbor-gaze
+                    min_dur = max(1.0, cfg.head_turn_min_duration * 0.6)
+                else:
+                    min_dur = cfg.head_turn_min_duration
                 if (
-                    t - state.head_turn_since >= cfg.head_turn_min_duration
+                    t - state.head_turn_since >= min_dur
                     and not state.head_turn_emitted
                 ):
                     flags.append(
@@ -124,12 +131,13 @@ class RuleEngine:
                 state.head_turn_since = None
                 state.head_turn_emitted = False
 
-            # 2. repeated downward pitch inside the sliding window
-            if obs.head_pitch > cfg.looking_down_pitch_threshold:
+            # 2. repeated downward pitch off-desk (lap/floor inspection, not normal exam paper writing)
+            off_desk_pitch_threshold = max(cfg.looking_down_pitch_threshold, 48.0)
+            if obs.head_pitch > off_desk_pitch_threshold:
                 if not state.down_episode_open:
                     state.down_events.append(t)
                     state.down_episode_open = True
-            elif obs.head_pitch < cfg.looking_down_pitch_threshold - 8:
+            elif obs.head_pitch < off_desk_pitch_threshold - 8:
                 state.down_episode_open = False
             state.down_events = [
                 at for at in state.down_events if t - at <= cfg.looking_down_window_sec
@@ -141,8 +149,8 @@ class RuleEngine:
                         "repeated_looking_down",
                         t,
                         state.down_events[0],
-                        f"{len(state.down_events)} downward-pitch episodes in "
-                        f"{cfg.looking_down_window_sec:.0f}s (threshold {cfg.looking_down_pitch_threshold:.0f}°)",
+                        f"{len(state.down_events)} off-desk downward episodes in "
+                        f"{cfg.looking_down_window_sec:.0f}s (threshold {off_desk_pitch_threshold:.0f}°)",
                     )
                 )
                 state.down_emitted = True
